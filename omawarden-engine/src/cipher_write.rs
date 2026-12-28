@@ -460,6 +460,12 @@ impl CipherUpdateDraft {
     }
 }
 
+fn is_stale_cipher_response(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    // Vaultwarden describes stale revisions as an out-of-date client copy.
+    message.contains("revision") || message.contains("client copy of this cipher is out of date")
+}
+
 impl VaultManager {
     pub(crate) fn create_cipher(
         &self,
@@ -1269,14 +1275,10 @@ impl VaultManager {
                     renewed_after_rejection = true;
                     token = renew()?;
                 }
-                Err(ApiError::HttpStatus(reqwest::StatusCode::CONFLICT, _)) => {
-                    return Err(WriteError::Conflict(
-                        "Cipher has been modified remotely. Please sync the vault before editing."
-                            .into(),
-                    ));
-                }
-                Err(ApiError::HttpStatus(reqwest::StatusCode::BAD_REQUEST, ref msg))
-                    if msg.to_lowercase().contains("revision") =>
+                Err(ApiError::HttpStatus(status, ref message))
+                    if status == reqwest::StatusCode::CONFLICT
+                        || (status == reqwest::StatusCode::BAD_REQUEST
+                            && is_stale_cipher_response(message)) =>
                 {
                     return Err(WriteError::Conflict(
                         "Cipher has been modified remotely. Please sync the vault before editing."

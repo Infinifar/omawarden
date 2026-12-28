@@ -2395,6 +2395,21 @@ fn test_edit_cipher_sends_encrypted_for() {
 
 #[test]
 fn test_edit_cipher_optimistic_concurrency_conflict_rejected() {
+    assert_edit_cipher_revision_conflict(
+        "409 Conflict",
+        "Cipher revisionDate does not match server",
+    );
+}
+
+#[test]
+fn test_edit_cipher_vaultwarden_stale_copy_rejected_as_revision_conflict() {
+    assert_edit_cipher_revision_conflict(
+        "400 Bad Request",
+        "The client copy of this cipher is out of date. Resync the client and try again.",
+    );
+}
+
+fn assert_edit_cipher_revision_conflict(http_status: &str, message: &str) {
     let (temp, api, _server_url, user_key) = setup_test_environment();
     let dir = temp.path();
     let cipher_id = "33333333-4444-5555-6666-777777777777";
@@ -2453,15 +2468,13 @@ fn test_edit_cipher_optimistic_concurrency_conflict_rejected() {
         assert_eq!(path, format!("/api/ciphers/{cipher_id}"));
         received = true;
 
-        // Simulate Bitwarden returning 409 Conflict
         let resp_body = json!({
-            "error": "Conflict",
-            "message": "Cipher revisionDate does not match server"
+            "message": message
         })
         .to_string();
 
         let response = format!(
-            "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "HTTP/1.1 {http_status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             resp_body.len(),
             resp_body
         );
@@ -2470,7 +2483,7 @@ fn test_edit_cipher_optimistic_concurrency_conflict_rejected() {
     }
 
     let out = cli.wait_with_output().unwrap();
-    assert!(!out.status.success(), "Should fail on 409 conflict");
+    assert!(!out.status.success(), "A stale edit must fail");
     assert!(received);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
