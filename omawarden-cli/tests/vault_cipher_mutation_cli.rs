@@ -2480,6 +2480,123 @@ fn test_edit_cipher_optimistic_concurrency_conflict_rejected() {
 }
 
 #[test]
+fn test_conditional_uri_edit_rejects_a_draft_opened_before_another_save() {
+    const OLD_URI: &str = "https://old.example.com";
+    const NEW_URI: &str = "https://new.example.com";
+    const STALE_URI: &str = "https://stale.example.com";
+    const NEW_REVISION: &str = "2026-11-09T12:00:00.000Z";
+
+    let (temp, api, _server_url, user_key) = setup_test_environment();
+    let dir = temp.path();
+    let cipher_id = "22111111-2222-3333-4444-555555555555";
+    add_login_cipher_with_uris_and_fields_to_cache(
+        dir,
+        &user_key,
+        cipher_id,
+        "Revision fixture",
+        &[OLD_URI],
+        &[],
+    );
+    let _daemon = start_unlocked_daemon(dir);
+    let socket = dir.join("omawarden.sock");
+    let ping = ipc(&socket, json!({"action": "ping"}));
+    assert!(omawarden_engine::daemon::ping_has_capability(
+        &ping,
+        omawarden_engine::daemon::CAPABILITY_CIPHER_UPDATE_EXPECTED_REVISION,
+    ));
+    let opened_item = ipc(
+        &socket,
+        json!({"action": "get_item", "query": cipher_id, "touch": false}),
+    );
+    let opened_revision = opened_item["item"]["updated_at"].as_str().unwrap();
+    assert_eq!(opened_revision, "2026-11-09T00:00:00.000Z");
+
+    let base_revision = opened_revision.to_owned();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match api.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "daemon did not send the edit");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (method, path, body) = read_request_with_method(&mut stream);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, format!("/api/ciphers/{cipher_id}"));
+        let mut payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["lastKnownRevisionDate"], base_revision);
+        assert!(payload.get("expected_revision").is_none());
+        for (row, expected) in payload["login"]["uris"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([OLD_URI, NEW_URI])
+        {
+            let uri = EncString::parse(row["uri"].as_str().unwrap())
+                .unwrap()
+                .decrypt_string(&user_key)
+                .unwrap();
+            assert_eq!(uri, expected);
+        }
+        assert_eq!(payload["login"]["uris"].as_array().unwrap().len(), 2);
+        payload["revisionDate"] = json!(NEW_REVISION);
+        let response = payload.to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+            response.len(),
+        )
+        .unwrap();
+        api
+    });
+    let receipt = ipc(
+        &socket,
+        json!({
+            "action": "cipher_update",
+            "id": cipher_id,
+            "expected_revision": opened_revision,
+            "uris": [{"uri": OLD_URI}, {"uri": NEW_URI}],
+        }),
+    );
+    assert_eq!(receipt["outcome"], "saved", "{receipt}");
+    assert_eq!(receipt["item"]["revisionDate"], NEW_REVISION);
+    let api = server.join().unwrap();
+
+    let cache = dir.join("data.json");
+    let before_stale_edit = fs::read(&cache).unwrap();
+    let rejected = ipc(
+        &socket,
+        json!({
+            "action": "cipher_update",
+            "id": cipher_id,
+            "expected_revision": opened_revision,
+            "uris": [{"uri": OLD_URI}, {"uri": STALE_URI}],
+        }),
+    );
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["outcome"], "conflict", "{rejected}");
+    assert_eq!(api.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(fs::read(&cache).unwrap(), before_stale_edit);
+
+    let saved_item = ipc(
+        &socket,
+        json!({"action": "get_item", "query": cipher_id, "touch": false}),
+    );
+    assert_eq!(saved_item["item"]["updated_at"], NEW_REVISION);
+    assert_eq!(
+        saved_item["item"]["login"]["uris"],
+        json!([{"uri": OLD_URI, "match": null}, {"uri": NEW_URI, "match": null}])
+    );
+}
+
+#[test]
 fn test_edit_cipher_no_fields_specified_rejected() {
     let (temp, _api, _server_url, user_key) = setup_test_environment();
     let dir = temp.path();

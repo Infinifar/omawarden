@@ -1,6 +1,9 @@
 //! Daemon-owned cipher mutations. Only encrypted payloads cross the HTTP
 //! boundary, and only receipts cross the return IPC boundary.
-use crate::api::{decrypt_sync_ciphers_with_context, ApiError, BitwardenApiClient, ClientContext};
+use crate::api::{
+    cipher_revision_date, decrypt_sync_ciphers_with_context, ApiError, BitwardenApiClient,
+    ClientContext,
+};
 use crate::crypto::{
     parse_rsa_private_key_der, parse_symmetric_key_from_decrypted_bytes, EncString,
     SymmetricCryptoKey,
@@ -409,6 +412,8 @@ pub(crate) struct CipherUpdateDraft {
     pub(crate) client: Option<Value>,
     pub(crate) id: Option<String>,
     pub(crate) target: Option<String>,
+    /// Server revision from the item the editor opened.
+    pub(crate) expected_revision: Option<String>,
     pub(crate) name: Option<String>,
     pub(crate) username: Option<String>,
     pub(crate) password: Option<String>,
@@ -427,6 +432,16 @@ pub(crate) struct CipherUpdateDraft {
 }
 
 impl CipherUpdateDraft {
+    fn check_revision(&self, actual: Option<&str>) -> Result<(), WriteError> {
+        match self.expected_revision.as_deref() {
+            Some(expected) if actual != Some(expected) => Err(WriteError::Conflict(
+                "Cipher changed since editing began. Sync and reopen the item before saving."
+                    .into(),
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn is_partial_only(&self) -> bool {
         (self.folder_id.is_some() || self.favorite.is_some())
             && self.name.is_none()
@@ -706,6 +721,7 @@ impl VaultManager {
                 .find(|c| c["id"] == resolved_item.id)
                 .cloned()
                 .ok_or_else(|| WriteError::Rejected("Cipher not found in local cache.".into()))?;
+            draft.check_revision(cipher_revision_date(&cipher_in_storage))?;
 
             let org_id_opt = resolved_item
                 .organization_id
@@ -776,6 +792,12 @@ impl VaultManager {
         // Per-user Favorite & Folder updates on Organization Ciphers route through
         // `PUT /ciphers/{id}/partial` (allowed on any readable Organization Cipher).
         if is_org_partial {
+            if draft.expected_revision.is_some() {
+                return Err(WriteError::Rejected(
+                    "The organization metadata update does not support a revision precondition."
+                        .into(),
+                ));
+            }
             let effective_folder_id: Option<String> = match draft.folder_id.as_deref() {
                 Some(raw) => {
                     let trimmed = raw.trim();
@@ -1171,11 +1193,7 @@ impl VaultManager {
         }
 
         // Concurrency check: include lastKnownRevisionDate and revisionDate
-        let cached_rev = payload
-            .get("revisionDate")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let cached_rev = cipher_revision_date(&payload).unwrap_or("").to_owned();
         payload["lastKnownRevisionDate"] = json!(cached_rev);
         payload["revisionDate"] = json!(cached_rev);
 
@@ -1220,19 +1238,29 @@ impl VaultManager {
                 .ok_or_else(|| WriteError::Rejected("Missing account ID. Sign in again.".into()))?;
             payload["encryptedFor"] = json!(encrypted_for);
 
-            let same_account = self
+            let current_storage = self
                 .storage_mgr
                 .load_existing()
-                .is_ok_and(|s| s.same_active_slot(&storage));
+                .map_err(|_| WriteError::Rejected("Cannot read the vault cache.".into()))?;
             let current = self
                 .is_unlocked
                 .read()
                 .is_ok_and(|unlocked| *unlocked && self.lock_generation() == generation);
-            if !same_account || !current {
+            if !current || !current_storage.same_active_slot(&storage) {
                 return Err(WriteError::Rejected(
                     "Session changed before updating the cipher.".into(),
                 ));
             }
+            if draft.expected_revision.is_some() {
+                // Sync or another client can update the cache during key or token work.
+                let revision = current_storage
+                    .ciphers
+                    .iter()
+                    .find(|cipher| cipher["id"] == target_id)
+                    .and_then(cipher_revision_date);
+                draft.check_revision(revision)?;
+            }
+            drop(current_storage);
 
             match client.update_cipher(&token, &target_id, &payload) {
                 Err(ApiError::HttpStatus(reqwest::StatusCode::UNAUTHORIZED, _))
@@ -1242,7 +1270,7 @@ impl VaultManager {
                     token = renew()?;
                 }
                 Err(ApiError::HttpStatus(reqwest::StatusCode::CONFLICT, _)) => {
-                    return Err(WriteError::Rejected(
+                    return Err(WriteError::Conflict(
                         "Cipher has been modified remotely. Please sync the vault before editing."
                             .into(),
                     ));
@@ -1250,7 +1278,7 @@ impl VaultManager {
                 Err(ApiError::HttpStatus(reqwest::StatusCode::BAD_REQUEST, ref msg))
                     if msg.to_lowercase().contains("revision") =>
                 {
-                    return Err(WriteError::Rejected(
+                    return Err(WriteError::Conflict(
                         "Cipher has been modified remotely. Please sync the vault before editing."
                             .into(),
                     ));
