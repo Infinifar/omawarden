@@ -10,12 +10,28 @@ use crate::crypto::{
 };
 use crate::ssh_write::WriteError;
 use crate::storage::VaultStorage;
-use crate::vault::VaultManager;
+use crate::vault::{VaultItem, VaultManager};
 use crate::vault_cache::{CacheSession, IndexUpdate};
+use chrono::DateTime;
 use rand_core::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::Mutex;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
+
+struct CipherUpdateGuard<'a> {
+    active: &'a Mutex<HashSet<String>>,
+    id: &'a str,
+}
+
+impl Drop for CipherUpdateGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.active.lock() {
+            active.remove(self.id);
+        }
+    }
+}
 
 /// Strictly resolves an Organization's 64-byte symmetric key (`org_key`).
 /// Fails closed if `enc_private_key` or the Organization's key is missing or
@@ -647,6 +663,20 @@ impl VaultManager {
         if !base.storage.same_active_slot(account) {
             return None;
         }
+        let revision = |cipher| {
+            cipher_revision_date(cipher).and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+        };
+        if base
+            .storage
+            .ciphers
+            .iter()
+            .find(|cached| cached["id"] == id)
+            .and_then(revision)
+            .zip(revision(cipher))
+            .is_some_and(|(current, incoming)| incoming < current)
+        {
+            return None;
+        }
         let mut updated = base.storage.clone();
         updated.ciphers.retain(|c| c["id"] != id);
         updated.ciphers.push(cipher.clone());
@@ -674,17 +704,29 @@ impl VaultManager {
         Some(())
     }
 
+    fn begin_cipher_update<'a>(&'a self, id: &'a str) -> Result<CipherUpdateGuard<'a>, WriteError> {
+        let mut active = self
+            .cipher_updates
+            .lock()
+            .map_err(|_| WriteError::Rejected("Cipher update state unavailable.".into()))?;
+        if !active.insert(id.to_owned()) {
+            return Err(WriteError::Rejected(
+                "An update to this cipher is already in progress. Try again after it completes."
+                    .into(),
+            ));
+        }
+        Ok(CipherUpdateGuard {
+            active: &self.cipher_updates,
+            id,
+        })
+    }
+
     pub(crate) fn update_cipher(
         &self,
         request: Value,
         context: Option<&ClientContext>,
     ) -> Result<Value, WriteError> {
         let generation = self.lock_generation();
-        let storage = self
-            .storage_mgr
-            .load_existing()
-            .map_err(|_| WriteError::Rejected("Cannot read the vault cache.".into()))?;
-
         let req_payload = if let Some(inner) = request.get("mutation").cloned() {
             inner
         } else {
@@ -695,7 +737,31 @@ impl VaultManager {
 
         let is_partial_only = draft.is_partial_only();
 
-        let (target_id, target_name, base_cipher, org_id_opt, is_org_partial) = {
+        let target = draft
+            .id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| draft.target.as_deref().filter(|s| !s.is_empty()))
+            .ok_or_else(|| WriteError::Rejected("Missing cipher target.".into()))?;
+        let VaultItem {
+            id: target_id,
+            name: target_name,
+            organization_id,
+            edit,
+            view_password,
+            ..
+        } = self
+            .resolve_cipher_target(target)
+            .map_err(WriteError::Rejected)?;
+        // Reserve the canonical ID from validation through cache publication.
+        // The registry mutex is released before any I/O.
+        let _update = self.begin_cipher_update(&target_id)?;
+        let storage = self
+            .storage_mgr
+            .load_existing()
+            .map_err(|_| WriteError::Rejected("Cannot read the vault cache.".into()))?;
+
+        let (base_cipher, org_id_opt, is_org_partial) = {
             let unlocked = self
                 .is_unlocked
                 .read()
@@ -711,26 +777,15 @@ impl VaultManager {
                 return Err(WriteError::Rejected("Vault session changed.".into()));
             }
 
-            let resolved_item = if let Some(id) = draft.id.as_deref().filter(|s| !s.is_empty()) {
-                self.resolve_cipher_target(id)
-                    .map_err(WriteError::Rejected)?
-            } else if let Some(target) = draft.target.as_deref().filter(|s| !s.is_empty()) {
-                self.resolve_cipher_target(target)
-                    .map_err(WriteError::Rejected)?
-            } else {
-                return Err(WriteError::Rejected("Missing cipher target.".into()));
-            };
-
             let cipher_in_storage = storage
                 .ciphers
                 .iter()
-                .find(|c| c["id"] == resolved_item.id)
+                .find(|c| c["id"] == target_id)
                 .cloned()
                 .ok_or_else(|| WriteError::Rejected("Cipher not found in local cache.".into()))?;
             draft.check_revision(cipher_revision_date(&cipher_in_storage))?;
 
-            let org_id_opt = resolved_item
-                .organization_id
+            let org_id_opt = organization_id
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
@@ -742,12 +797,12 @@ impl VaultManager {
             let is_org = org_id_opt.is_some();
 
             if is_org && !is_partial_only {
-                if !resolved_item.edit {
+                if !edit {
                     return Err(WriteError::Rejected(
                         "You do not have permission to edit this Organization cipher.".into(),
                     ));
                 }
-                if !resolved_item.view_password {
+                if !view_password {
                     return Err(WriteError::Rejected(
                         "Cannot edit Organization cipher while passwords are hidden (viewPassword is false)."
                             .into(),
@@ -786,13 +841,7 @@ impl VaultManager {
                 }
             }
 
-            (
-                resolved_item.id,
-                resolved_item.name,
-                cipher_in_storage,
-                org_id_opt,
-                is_org && is_partial_only,
-            )
+            (cipher_in_storage, org_id_opt, is_org && is_partial_only)
         };
 
         // Per-user Favorite & Folder updates on Organization Ciphers route through
@@ -885,9 +934,13 @@ impl VaultManager {
                 }
             };
 
-            let updated_cipher = if cipher.get("id").and_then(Value::as_str).is_some()
-                && cipher.get("name").is_some()
+            if cipher
+                .get("id")
+                .is_some_and(|id| id.as_str() != Some(target_id.as_str()))
             {
+                return Err(WriteError::Unknown);
+            }
+            let updated_cipher = if cipher.get("id").is_some() && cipher.get("name").is_some() {
                 cipher
             } else {
                 let mut merged = base_cipher;
@@ -899,17 +952,13 @@ impl VaultManager {
                 merged
             };
 
-            let id = updated_cipher["id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .unwrap_or(&target_id);
             let receipt = json!({
-                "id": id,
+                "id": target_id,
                 "name": target_name,
-                "revisionDate": updated_cipher["revisionDate"].as_str(),
+                "revisionDate": cipher_revision_date(&updated_cipher),
             });
             let cached = self
-                .cache_created_cipher(&storage, generation, &updated_cipher, id)
+                .cache_created_cipher(&storage, generation, &updated_cipher, &target_id)
                 .is_some();
             return Ok(
                 json!({"ok": true, "outcome": if cached { "saved" } else { "saved_needs_sync" }, "item": receipt}),
@@ -1289,18 +1338,17 @@ impl VaultManager {
             }
         };
 
-        let id = cipher["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or(WriteError::Unknown)?;
+        if cipher["id"].as_str() != Some(target_id.as_str()) {
+            return Err(WriteError::Unknown);
+        }
         let effective_name = draft.name.as_deref().unwrap_or(&target_name);
         let receipt = json!({
-            "id": id,
+            "id": target_id,
             "name": effective_name,
-            "revisionDate": cipher["revisionDate"].as_str(),
+            "revisionDate": cipher_revision_date(&cipher),
         });
         let cached = self
-            .cache_created_cipher(&storage, generation, &cipher, id)
+            .cache_created_cipher(&storage, generation, &cipher, &target_id)
             .is_some();
         Ok(
             json!({"ok": true, "outcome": if cached { "saved" } else { "saved_needs_sync" }, "item": receipt}),

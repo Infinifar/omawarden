@@ -2526,24 +2526,7 @@ fn test_conditional_uri_edit_rejects_a_draft_opened_before_another_save() {
 
     let base_revision = opened_revision.to_owned();
     let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
-            match api.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "daemon did not send the edit");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("{error}"),
-            }
-        };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let (method, path, body) = read_request_with_method(&mut stream);
-        assert_eq!(method, "PUT");
-        assert_eq!(path, format!("/api/ciphers/{cipher_id}"));
-        let mut payload: Value = serde_json::from_slice(&body).unwrap();
+        let (stream, mut payload) = accept_conditional_update(&api, cipher_id);
         assert_eq!(payload["lastKnownRevisionDate"], base_revision);
         assert!(payload.get("expected_revision").is_none());
         for (row, expected) in payload["login"]["uris"]
@@ -2560,13 +2543,7 @@ fn test_conditional_uri_edit_rejects_a_draft_opened_before_another_save() {
         }
         assert_eq!(payload["login"]["uris"].as_array().unwrap().len(), 2);
         payload["revisionDate"] = json!(NEW_REVISION);
-        let response = payload.to_string();
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-            response.len(),
-        )
-        .unwrap();
+        send_conditional_update_response(stream, &payload);
         api
     });
     let receipt = ipc(
@@ -2606,6 +2583,197 @@ fn test_conditional_uri_edit_rejects_a_draft_opened_before_another_save() {
     assert_eq!(
         saved_item["item"]["login"]["uris"],
         json!([{"uri": OLD_URI, "match": null}, {"uri": NEW_URI, "match": null}])
+    );
+}
+
+fn accept_conditional_update(api: &TcpListener, cipher_id: &str) -> (TcpStream, Value) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match api.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "daemon did not send the edit");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (method, path, body) = read_request_with_method(&mut stream);
+    assert_eq!(method, "PUT");
+    assert_eq!(path, format!("/api/ciphers/{cipher_id}"));
+    (stream, serde_json::from_slice(&body).unwrap())
+}
+
+fn send_conditional_update_response(mut stream: TcpStream, payload: &Value) {
+    let response = payload.to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+        response.len(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_conditional_updates_exclude_same_cipher_and_allow_independent_cipher() {
+    const FIRST_ID: &str = "22111111-2222-3333-4444-555555555555";
+    const OTHER_ID: &str = "33111111-2222-3333-4444-555555555555";
+    const OPENED_REVISION: &str = "2026-11-09T00:00:00.000Z";
+    const SAVED_REVISION: &str = "2026-11-09T00:00:00.100Z";
+    let (temp, api, _, user_key) = setup_test_environment();
+    let dir = temp.path();
+    for (id, name) in [(FIRST_ID, "First target"), (OTHER_ID, "Independent target")] {
+        add_login_cipher_with_uris_and_fields_to_cache(
+            dir,
+            &user_key,
+            id,
+            name,
+            &["https://before.example.com"],
+            &[],
+        );
+    }
+    let _daemon = start_unlocked_daemon(dir);
+    let socket = dir.join("omawarden.sock");
+    let update = |target: &str, uri| {
+        ipc(
+            &socket,
+            json!({
+                "action": "cipher_update",
+                "target": target,
+                "expected_revision": OPENED_REVISION,
+                "uris": [{"uri": uri}],
+            }),
+        )
+    };
+
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| update(FIRST_ID, "https://after.example.com"));
+        let (first_stream, mut first_payload) = accept_conditional_update(&api, FIRST_ID);
+        assert_eq!(first_payload["lastKnownRevisionDate"], OPENED_REVISION);
+
+        let (send_second, second_reply) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            let _ = send_second.send(update("First target", "https://stale.example.com"));
+        });
+        let rejected = second_reply.recv_timeout(Duration::from_secs(3));
+        if rejected.is_err() {
+            // Unblock a regression that sent a second HTTP request so the test can
+            // report a failure without waiting for the daemon's network timeout.
+            let (stream, mut payload) = accept_conditional_update(&api, FIRST_ID);
+            payload["revisionDate"] = json!(SAVED_REVISION);
+            send_conditional_update_response(stream, &payload);
+        }
+        let rejected =
+            rejected.expect("same cipher update must return before the first PUT completes");
+        assert_eq!(rejected["ok"], false, "{rejected}");
+        assert_eq!(rejected["outcome"], "rejected", "{rejected}");
+        assert!(
+            rejected["error"].as_str().unwrap().contains("in progress"),
+            "{rejected}"
+        );
+        assert_eq!(api.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+        let other = scope.spawn(|| update(OTHER_ID, "https://independent.example.com"));
+        let (other_stream, mut other_payload) = accept_conditional_update(&api, OTHER_ID);
+        other_payload["revisionDate"] = json!(SAVED_REVISION);
+        send_conditional_update_response(other_stream, &other_payload);
+        let other = other.join().unwrap();
+        assert_eq!(other["outcome"], "saved", "{other}");
+
+        first_payload["revisionDate"] = json!(SAVED_REVISION);
+        send_conditional_update_response(first_stream, &first_payload);
+        let first = first.join().unwrap();
+        assert_eq!(first["outcome"], "saved", "{first}");
+    });
+
+    let stale = update(FIRST_ID, "https://stale.example.com");
+    assert_eq!(stale["outcome"], "conflict", "{stale}");
+    assert_eq!(api.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    let saved = ipc(
+        &socket,
+        json!({"action": "get_item", "query": FIRST_ID, "touch": false}),
+    );
+    assert_eq!(saved["item"]["updated_at"], SAVED_REVISION);
+    assert_eq!(
+        saved["item"]["login"]["uris"][0]["uri"],
+        "https://after.example.com"
+    );
+}
+
+fn assert_update_receipt_leaves_cache_unchanged(
+    wrong_id: bool,
+    revision: &str,
+    expected_outcome: &str,
+) {
+    const CIPHER_ID: &str = "22111111-2222-3333-4444-555555555555";
+    const OTHER_ID: &str = "33111111-2222-3333-4444-555555555555";
+    const OPENED_REVISION: &str = "2026-11-09T00:00:00.000Z";
+    let (temp, api, _, user_key) = setup_test_environment();
+    let dir = temp.path();
+    for (id, name) in [(CIPHER_ID, "Update target"), (OTHER_ID, "Untouched target")] {
+        add_login_cipher_with_uris_and_fields_to_cache(
+            dir,
+            &user_key,
+            id,
+            name,
+            &["https://before.example.com"],
+            &[],
+        );
+    }
+    let _daemon = start_unlocked_daemon(dir);
+    let socket = dir.join("omawarden.sock");
+    let cache = dir.join("data.json");
+    let original_cache = fs::read(&cache).unwrap();
+    let read_item = |id: &str| {
+        ipc(
+            &socket,
+            json!({"action": "get_item", "query": id, "touch": false}),
+        )
+    };
+    let initial_items = [read_item(CIPHER_ID), read_item(OTHER_ID)];
+
+    let receipt_id = if wrong_id { OTHER_ID } else { CIPHER_ID };
+    let receipt = std::thread::scope(|scope| {
+        let update = scope.spawn(|| {
+            ipc(
+                &socket,
+                json!({
+                    "action": "cipher_update",
+                    "id": CIPHER_ID,
+                    "expected_revision": OPENED_REVISION,
+                    "uris": [{"uri": "https://must-not-publish.example.com"}],
+                }),
+            )
+        });
+        let (stream, mut payload) = accept_conditional_update(&api, CIPHER_ID);
+        payload["id"] = json!(receipt_id);
+        payload["revisionDate"] = json!(revision);
+        send_conditional_update_response(stream, &payload);
+        update.join().unwrap()
+    });
+
+    assert_eq!(receipt["ok"], !wrong_id, "{receipt}");
+    assert_eq!(receipt["outcome"], expected_outcome, "{receipt}");
+    assert_eq!(api.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(fs::read(&cache).unwrap(), original_cache);
+    assert_eq!([read_item(CIPHER_ID), read_item(OTHER_ID)], initial_items);
+}
+
+#[test]
+fn test_conditional_update_rejects_receipt_for_another_cipher() {
+    assert_update_receipt_leaves_cache_unchanged(true, "2026-11-09T00:00:00.100Z", "unknown");
+}
+
+#[test]
+fn test_conditional_update_does_not_publish_an_older_receipt() {
+    // Earlier than the cached revision, despite sorting after it as text.
+    assert_update_receipt_leaves_cache_unchanged(
+        false,
+        "2026-11-09T00:59:59.900+01:00",
+        "saved_needs_sync",
     );
 }
 
