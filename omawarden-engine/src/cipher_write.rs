@@ -12,25 +12,188 @@ use crate::ssh_write::WriteError;
 use crate::storage::VaultStorage;
 use crate::vault::{VaultItem, VaultManager};
 use crate::vault_cache::{CacheSession, IndexUpdate};
-use chrono::DateTime;
+use chrono::{DateTime, FixedOffset};
 use rand_core::RngCore;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
+#[derive(Default)]
+pub(crate) struct CipherUpdates {
+    active: HashSet<String>,
+    credential_id: Option<String>,
+    pending: HashMap<String, Option<DateTime<FixedOffset>>>,
+}
+
+impl CipherUpdates {
+    pub(crate) fn clear_pending(&mut self) {
+        self.credential_id = None;
+        self.pending.clear();
+    }
+
+    /// Called only after a full sync publishes its validated snapshot.
+    pub(crate) fn reconcile(&mut self, storage: &VaultStorage) {
+        if self.pending.is_empty()
+            || self.credential_id.as_deref() != storage.scoped_credential_id()
+        {
+            return;
+        }
+        for cipher in &storage.ciphers {
+            let Some(id) = cipher["id"].as_str() else {
+                continue;
+            };
+            if self.pending.get(id).is_some_and(|expected| {
+                has_full_cipher_shape(cipher)
+                    && parsed_cipher_revision(cipher)
+                        .is_some_and(|current| expected.is_none_or(|expected| current >= expected))
+            }) {
+                self.pending.remove(id);
+                if self.pending.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 struct CipherUpdateGuard<'a> {
-    active: &'a Mutex<HashSet<String>>,
+    updates: &'a Mutex<CipherUpdates>,
     id: &'a str,
+}
+
+impl CipherUpdateGuard<'_> {
+    fn check_pending(&self, credential_id: &str) -> Result<(), WriteError> {
+        let updates = self
+            .updates
+            .lock()
+            .map_err(|_| WriteError::Rejected("Cipher update state unavailable.".into()))?;
+        if updates.credential_id.as_deref() == Some(credential_id)
+            && updates.pending.contains_key(self.id)
+        {
+            return Err(WriteError::Rejected(
+                "Sync the vault before editing this cipher again.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Record the receipt before releasing the write barrier or the item's reservation.
+    fn require_sync(&self, credential_id: &str, revision: Option<DateTime<FixedOffset>>) {
+        if let Ok(mut updates) = self.updates.lock() {
+            if updates.credential_id.as_deref() != Some(credential_id) {
+                updates.pending.clear();
+                updates.credential_id = Some(credential_id.to_owned());
+            }
+            updates.pending.insert(self.id.to_owned(), revision);
+        }
+    }
+
+    fn response(
+        &self,
+        result: Result<Value, ApiError>,
+        credential_id: &str,
+        baseline_revision: Option<DateTime<FixedOffset>>,
+    ) -> Result<Value, WriteError> {
+        result.map_err(|error| {
+            let error = WriteError::from(error);
+            if matches!(error, WriteError::Unknown) {
+                self.require_sync(credential_id, baseline_revision);
+            }
+            error
+        })
+    }
 }
 
 impl Drop for CipherUpdateGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(self.id);
+        if let Ok(mut updates) = self.updates.lock() {
+            updates.active.remove(self.id);
         }
     }
+}
+
+fn parsed_cipher_revision(cipher: &Value) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(cipher_revision_date(cipher)?).ok()
+}
+
+// Unlike sync's tolerant decoder, a full mutation receipt must describe the
+// item that would replace the existing cache record.
+fn has_full_cipher_shape(cipher: &Value) -> bool {
+    if !cipher["name"]
+        .as_str()
+        .is_some_and(|name| EncString::parse(name).is_ok())
+    {
+        return false;
+    }
+    match cipher["type"].as_i64() {
+        Some(1) => cipher_body(cipher, "login", "Login").is_object(),
+        Some(2) => true, // Secure note content lives in the common notes field.
+        Some(3) => cipher_body(cipher, "card", "Card").is_object(),
+        Some(4) => cipher_body(cipher, "identity", "Identity").is_object(),
+        Some(5) => cipher_body(cipher, "sshKey", "SshKey").is_object(),
+        _ => false,
+    }
+}
+
+fn cipher_body<'a>(cipher: &'a Value, key: &str, alias: &str) -> &'a Value {
+    cipher.get(key).unwrap_or(&cipher[alias])
+}
+
+fn covers_submitted_data(actual: &Value, submitted: &Value) -> bool {
+    match submitted {
+        Value::Null => true,
+        Value::String(value) if value.is_empty() => true,
+        Value::Array(entries) => {
+            entries.is_empty()
+                || actual.as_array().is_some_and(|fields| {
+                    fields.len() >= entries.len()
+                        && fields
+                            .iter()
+                            .zip(entries)
+                            .all(|(actual, submitted)| covers_submitted_data(actual, submitted))
+                })
+        }
+        Value::Object(fields) => {
+            actual.is_object()
+                && fields
+                    .iter()
+                    .all(|(name, submitted)| covers_submitted_data(&actual[name], submitted))
+        }
+        _ => actual == submitted,
+    }
+}
+
+fn is_full_update_receipt(cipher: &Value, payload: &Value) -> bool {
+    // The server can add metadata, but omitting or changing opaque submitted
+    // values is not enough to publish a replacement for the cached item.
+    has_full_cipher_shape(cipher)
+        && cipher["type"].as_i64() == Some(payload["type"].as_i64().unwrap_or(1))
+        && [
+            "name",
+            "notes",
+            "organizationId",
+            "key",
+            "fields",
+            "passwordHistory",
+            "attachments",
+        ]
+        .into_iter()
+        .all(|field| covers_submitted_data(&cipher[field], &payload[field]))
+        && [
+            ("login", "Login"),
+            ("card", "Card"),
+            ("identity", "Identity"),
+            ("sshKey", "SshKey"),
+        ]
+        .into_iter()
+        .all(|(field, alias)| {
+            covers_submitted_data(
+                cipher_body(cipher, field, alias),
+                cipher_body(payload, field, alias),
+            )
+        })
 }
 
 /// Strictly resolves an Organization's 64-byte symmetric key (`org_key`).
@@ -663,16 +826,13 @@ impl VaultManager {
         if !base.storage.same_active_slot(account) {
             return None;
         }
-        let revision = |cipher| {
-            cipher_revision_date(cipher).and_then(|date| DateTime::parse_from_rfc3339(date).ok())
-        };
         if base
             .storage
             .ciphers
             .iter()
             .find(|cached| cached["id"] == id)
-            .and_then(revision)
-            .zip(revision(cipher))
+            .and_then(parsed_cipher_revision)
+            .zip(parsed_cipher_revision(cipher))
             .is_some_and(|(current, incoming)| incoming < current)
         {
             return None;
@@ -705,18 +865,18 @@ impl VaultManager {
     }
 
     fn begin_cipher_update<'a>(&'a self, id: &'a str) -> Result<CipherUpdateGuard<'a>, WriteError> {
-        let mut active = self
+        let mut updates = self
             .cipher_updates
             .lock()
             .map_err(|_| WriteError::Rejected("Cipher update state unavailable.".into()))?;
-        if !active.insert(id.to_owned()) {
+        if !updates.active.insert(id.to_owned()) {
             return Err(WriteError::Rejected(
                 "An update to this cipher is already in progress. Try again after it completes."
                     .into(),
             ));
         }
         Ok(CipherUpdateGuard {
-            active: &self.cipher_updates,
+            updates: &self.cipher_updates,
             id,
         })
     }
@@ -755,11 +915,14 @@ impl VaultManager {
             .map_err(WriteError::Rejected)?;
         // Reserve the canonical ID from validation through cache publication.
         // The registry mutex is released before any I/O.
-        let _update = self.begin_cipher_update(&target_id)?;
+        let update = self.begin_cipher_update(&target_id)?;
         let storage = self
             .storage_mgr
             .load_existing()
             .map_err(|_| WriteError::Rejected("Cannot read the vault cache.".into()))?;
+        let credential_id = storage.scoped_credential_id().ok_or_else(|| {
+            WriteError::Rejected("Sign in again to use account-scoped credentials.".into())
+        })?;
 
         let (base_cipher, org_id_opt, is_org_partial) = {
             let unlocked = self
@@ -776,6 +939,7 @@ impl VaultManager {
             {
                 return Err(WriteError::Rejected("Vault session changed.".into()));
             }
+            update.check_pending(credential_id)?;
 
             let cipher_in_storage = storage
                 .ciphers
@@ -843,6 +1007,7 @@ impl VaultManager {
 
             (cipher_in_storage, org_id_opt, is_org && is_partial_only)
         };
+        let baseline_revision = parsed_cipher_revision(&base_cipher);
 
         // Per-user Favorite & Folder updates on Organization Ciphers route through
         // `PUT /ciphers/{id}/partial` (allowed on any readable Organization Cipher).
@@ -930,7 +1095,7 @@ impl VaultManager {
                         renewed_after_rejection = true;
                         token = renew()?;
                     }
-                    result => break result?,
+                    result => break update.response(result, credential_id, baseline_revision)?,
                 }
             };
 
@@ -938,6 +1103,7 @@ impl VaultManager {
                 .get("id")
                 .is_some_and(|id| id.as_str() != Some(target_id.as_str()))
             {
+                update.require_sync(credential_id, baseline_revision);
                 return Err(WriteError::Unknown);
             }
             let updated_cipher = if cipher.get("id").is_some() && cipher.get("name").is_some() {
@@ -960,6 +1126,12 @@ impl VaultManager {
             let cached = self
                 .cache_created_cipher(&storage, generation, &updated_cipher, &target_id)
                 .is_some();
+            if !cached {
+                update.require_sync(
+                    credential_id,
+                    baseline_revision.max(parsed_cipher_revision(&updated_cipher)),
+                );
+            }
             return Ok(
                 json!({"ok": true, "outcome": if cached { "saved" } else { "saved_needs_sync" }, "item": receipt}),
             );
@@ -1015,6 +1187,7 @@ impl VaultManager {
             }
             key
         };
+        drop(user_key_guard);
 
         let mut field_changed = false;
 
@@ -1246,6 +1419,7 @@ impl VaultManager {
                 "No fields specified to edit. Provide at least one field to update (e.g. --password).".into(),
             ));
         }
+        drop(cipher_key);
 
         // Concurrency check: include lastKnownRevisionDate and revisionDate
         let cached_rev = cipher_revision_date(&payload).unwrap_or("").to_owned();
@@ -1334,22 +1508,29 @@ impl VaultManager {
                             .into(),
                     ));
                 }
-                result => break result?,
+                result => break update.response(result, credential_id, baseline_revision)?,
             }
         };
 
         if cipher["id"].as_str() != Some(target_id.as_str()) {
+            update.require_sync(credential_id, baseline_revision);
             return Err(WriteError::Unknown);
+        }
+        let revision = parsed_cipher_revision(&cipher);
+        let cached = revision.is_some()
+            && is_full_update_receipt(&cipher, &payload)
+            && self
+                .cache_created_cipher(&storage, generation, &cipher, &target_id)
+                .is_some();
+        if !cached {
+            update.require_sync(credential_id, baseline_revision.max(revision));
         }
         let effective_name = draft.name.as_deref().unwrap_or(&target_name);
         let receipt = json!({
             "id": target_id,
             "name": effective_name,
-            "revisionDate": cipher_revision_date(&cipher),
+            "revisionDate": revision.and_then(|_| cipher_revision_date(&cipher)),
         });
-        let cached = self
-            .cache_created_cipher(&storage, generation, &cipher, &target_id)
-            .is_some();
         Ok(
             json!({"ok": true, "outcome": if cached { "saved" } else { "saved_needs_sync" }, "item": receipt}),
         )
