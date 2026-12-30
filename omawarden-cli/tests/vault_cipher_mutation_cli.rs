@@ -2626,6 +2626,97 @@ fn send_vault_json_response(mut stream: TcpStream, payload: &Value) {
 }
 
 #[test]
+fn test_conditional_update_accepts_server_managed_fields_in_receipt() {
+    const CIPHER_ID: &str = "22111111-2222-3333-4444-555555555555";
+    const OPENED_REVISION: &str = "2026-11-09T00:00:00.000Z";
+    const SAVED_REVISION: &str = "2026-11-09T00:00:00.100Z";
+    const NEW_URI: &str = "https://new.example.com/login";
+    const OTHER_URI: &str = "https://other.example.com/login";
+    const ATTACHMENT_URL: &str = "https://vault.example.com/attachments/fixture?signature=new";
+    let (temp, api, _, user_key) = setup_test_environment();
+    let dir = temp.path();
+    let cache_path = dir.join("data.json");
+    let mut storage: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    let encrypt = |value| user_key.encrypt_string(value).unwrap();
+    let old_uri = encrypt("https://old.example.com/login");
+    let old_password = encrypt("old-password");
+    storage["ciphers"] = json!([{
+        "id": CIPHER_ID,
+        "type": 1,
+        "name": encrypt("Login fixture"),
+        "revisionDate": OPENED_REVISION,
+        "login": {
+            "uri": old_uri,
+            "uris": [
+                {"uri": old_uri, "match": null},
+                {"uri": encrypt(OTHER_URI), "match": 3}
+            ],
+            "password": old_password,
+            "passwordRevisionDate": OPENED_REVISION
+        },
+        "passwordHistory": [{
+            "password": encrypt("older-password"),
+            "lastUsedDate": "2026-11-08T00:00:00Z"
+        }],
+        "attachments": [{
+            "id": "fixture-attachment",
+            "fileName": encrypt("fixture.txt"),
+            "size": "42",
+            "url": "https://vault.example.com/attachments/fixture?signature=old"
+        }]
+    }]);
+    fs::write(&cache_path, storage.to_string()).unwrap();
+    let _daemon = start_unlocked_daemon(dir);
+    let socket = dir.join("omawarden.sock");
+
+    let receipt = std::thread::scope(|scope| {
+        let update = scope.spawn(|| {
+            ipc(
+                &socket,
+                json!({
+                    "action": "cipher_update",
+                    "id": CIPHER_ID,
+                    "expected_revision": OPENED_REVISION,
+                    "password": "new-password",
+                    "uri": NEW_URI
+                }),
+            )
+        });
+        let (stream, mut cipher) = accept_conditional_update(&api, CIPHER_ID);
+        assert_eq!(cipher["lastKnownRevisionDate"], OPENED_REVISION);
+        cipher["revisionDate"] = json!(SAVED_REVISION);
+        cipher["login"]["passwordRevisionDate"] = json!(SAVED_REVISION);
+        cipher["login"]["uri"] = cipher["login"]["uris"][0]["uri"].clone();
+        cipher["passwordHistory"].as_array_mut().unwrap().insert(
+            0,
+            json!({"password": old_password, "lastUsedDate": SAVED_REVISION}),
+        );
+        cipher["attachments"][0]["url"] = json!(ATTACHMENT_URL);
+        send_vault_json_response(stream, &cipher);
+        update.join().unwrap()
+    });
+
+    assert_eq!(receipt["outcome"], "saved", "{receipt}");
+    assert_eq!(receipt["item"]["revisionDate"], SAVED_REVISION);
+    assert_eq!(api.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    let saved = ipc(
+        &socket,
+        json!({"action": "get_item", "query": CIPHER_ID, "touch": false}),
+    );
+    assert_eq!(saved["item"]["updated_at"], SAVED_REVISION);
+    assert_eq!(saved["item"]["login"]["password"], "new-password");
+    assert_eq!(
+        saved["item"]["login"]["uris"],
+        json!([{"uri": NEW_URI, "match": null}, {"uri": OTHER_URI, "match": 3}])
+    );
+    assert_eq!(
+        saved["item"]["login"]["password_history"][0]["password"],
+        "old-password"
+    );
+    assert_eq!(saved["item"]["attachments"][0]["url"], ATTACHMENT_URL);
+}
+
+#[test]
 fn test_conditional_updates_exclude_same_cipher_and_allow_independent_cipher() {
     const FIRST_ID: &str = "22111111-2222-3333-4444-555555555555";
     const OTHER_ID: &str = "33111111-2222-3333-4444-555555555555";
@@ -3126,6 +3217,68 @@ fn test_edit_cipher_organization_read_only_rejected() {
         stderr.contains("You do not have permission to edit this Organization cipher."),
         "Unexpected error output: {stderr}"
     );
+}
+
+#[test]
+fn test_edit_cipher_organization_partial_rejects_expected_revision() {
+    const CIPHER_ID: &str = "55555555-6666-7777-8888-999999999999";
+    const OPENED_REVISION: &str = "2026-11-09T00:00:00.000Z";
+    let (temp, api, _, user_key) = setup_test_environment();
+    let dir = temp.path();
+    add_cipher_to_cache(dir, &user_key, CIPHER_ID, "Org Item Edit", "orguser");
+    let cache_path = dir.join("data.json");
+    let mut storage: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    storage["ciphers"][0]["organizationId"] = json!("org-uuid-1");
+    let original_cache = storage.to_string();
+    fs::write(&cache_path, &original_cache).unwrap();
+    let _daemon = start_unlocked_daemon(dir);
+    let socket = dir.join("omawarden.sock");
+
+    for revision in [OPENED_REVISION, "2026-11-08T00:00:00Z"] {
+        let receipt = ipc(
+            &socket,
+            json!({
+                "action": "cipher_update",
+                "id": CIPHER_ID,
+                "expected_revision": revision,
+                "favorite": true
+            }),
+        );
+        assert_eq!(receipt["ok"], false, "{receipt}");
+        assert_eq!(receipt["outcome"], "rejected", "{receipt}");
+        assert!(
+            receipt["error"]
+                .as_str()
+                .unwrap()
+                .contains("does not support a revision precondition"),
+            "{receipt}"
+        );
+        assert_eq!(api.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(fs::read_to_string(&cache_path).unwrap(), original_cache);
+    }
+
+    let receipt = std::thread::scope(|scope| {
+        let update = scope.spawn(|| {
+            ipc(
+                &socket,
+                json!({"action": "cipher_update", "id": CIPHER_ID, "favorite": true}),
+            )
+        });
+        let (stream, method, path, body) = accept_vault_request(&api);
+        assert_eq!(method, "PUT");
+        assert_eq!(path, format!("/api/ciphers/{CIPHER_ID}/partial"));
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload, json!({"folderId": null, "favorite": true}));
+        send_vault_json_response(stream, &json!({}));
+        update.join().unwrap()
+    });
+    assert_eq!(receipt["outcome"], "saved", "{receipt}");
+    assert_eq!(api.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    let saved = ipc(
+        &socket,
+        json!({"action": "get_item", "query": CIPHER_ID, "touch": false}),
+    );
+    assert_eq!(saved["item"]["favorite"], true);
 }
 
 #[test]

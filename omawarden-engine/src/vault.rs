@@ -1747,9 +1747,9 @@ impl VaultManager {
                 *retained = None;
                 *binding = None;
                 *storage = replacement;
-            }
-            if let Ok(mut updates) = self.cipher_updates.lock() {
-                updates.clear_pending();
+                if let Ok(mut updates) = self.cipher_updates.lock() {
+                    updates.clear_pending();
+                }
             }
             reset_session();
             self.unlock_context()
